@@ -40,6 +40,10 @@ brain-hands login
 
 This opens a headed Chromium window on `https://gemini.google.com/app`. Log into your Google account, then press Enter in the terminal to save the persistent profile. (Run this once per machine.)
 
+## Config file
+
+Run `brain-hands init` to generate `./brain-hands.orch.json` in the current directory (use `--force` to overwrite). The file is merged over built-in defaults; CLI flags (`--model`, `--headed`/`--headless`) override config values.
+
 ## Usage
 
 All commands run from the repository you want to work on (state is stored in `.git/brain_hands_session.json`).

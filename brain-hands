@@ -15,20 +15,22 @@ from typing import Any
 
 from playwright.sync_api import Locator, Page, TimeoutError as PlaywrightTimeoutError, sync_playwright
 
-DEFAULT_HANDS_MODEL = os.environ.get("BRAIN_HANDS_MODEL", "opencode/hy4-flash-free")
 TMP_DIR = Path(os.environ.get("BRAIN_HANDS_TMP_DIR", "/home/amaan/opencode-tmp"))
 DEFAULT_DUMP_PATH = Path(os.environ.get("BRAIN_HANDS_DUMP_PATH", str(TMP_DIR / "brain_hands_dump.md")))
 DEFAULT_PLAN_PATH = Path(os.environ.get("BRAIN_HANDS_PLAN_PATH", str(TMP_DIR / "brain_hands_plan.md")))
-BROWSER_PROFILE = Path(os.environ.get("BRAIN_HANDS_BROWSER_PROFILE", str(Path.home() / ".local/share/brain-hands/browser_profile")))
 SESSION_FILENAME = "brain_hands_session.json"
-GEMINI_URL = "https://gemini.google.com/app"
+CONFIG_FILENAME = "brain-hands.orch.json"
 DEBUG_SCREENSHOT = TMP_DIR / "gemini_debug.png"
 DEBUG_HTML = TMP_DIR / "gemini_debug.html"
 INIT_TIMEOUT = 30.0
-SEND_TIMEOUT = 90.0
-DUMP_TARGET_KB = 120
+PROMPT_BOX_WAIT_SEC = 20.0
+DEFAULT_HANDS_MODEL = "opencode/hy4-flash-free"
+GEMINI_URL_DEFAULT = "https://gemini.google.com/app"
 
 EPILOG = """examples:
+  # initialize brain-hands.orch.json (defaults) in the current directory
+  brain-hands init
+
   # default: OpenCode collects core files, then pastes the Markdown dump into Gemini's input box
   brain-hands start "write an md file explaining schema.sql in BloodMoon"
 
@@ -48,27 +50,34 @@ EPILOG = """examples:
   brain-hands start "task description" --headless
 """
 
-PROMPT_SELECTOR = (
-    'rich-textarea div[contenteditable="true"], '
-    'div.ql-editor[contenteditable="true"], '
-    'div[role="textbox"][contenteditable="true"]'
-)
-RESPONSE_SELECTOR = "model-response, message-content"
-STOP_SELECTORS = 'button[aria-label*="Stop" i], button[data-test-id*="stop" i], button[title*="Stop" i]'
+DEFAULT_CONFIG: dict[str, Any] = {
+    "prompt": "",
+    "hands": {
+        "collect_model": "opencode/hy4-flash-free",
+        "apply_model": "opencode/hy4-flash-free",
+        "auto": True,
+        "max_dump_kb": 120,
+        "collect_prompt_template": "DO NOT modify any project files. Locate every file relevant to this task (core source files, interfaces/headers, direct callers, configs). Write a single consolidated Markdown file to {dump_path} containing: (1) a file tree of relevant files, and (2) each file's relative path and complete verbatim contents in fenced code blocks. Keep total output under {max_dump_kb} KB by skipping unrelated UI/string dumps.\n\nTask: {prompt}",
+        "apply_prompt_template": "Implement every change specified in {plan_path} verbatim across the repository. Read {plan_path} first, apply all edits cleanly, verify there are no syntax errors, and summarize what was changed.",
+    },
+    "gemini": {
+        "url": "https://gemini.google.com/app",
+        "profile_dir": "~/.local/share/brain-hands/browser_profile",
+        "headless": True,
+        "timeout_sec": 90,
+        "prompt_selector": "rich-textarea div[contenteditable='true'], div.ql-editor[contenteditable='true'], div[role='textbox'][contenteditable='true']",
+        "send_selector": "button[aria-label*='Send' i]",
+        "stop_selector": "button[aria-label*='Stop' i]",
+        "response_selector": "model-response, message-content",
+        "architect_prompt_template": "You are the senior architect. Analyze the attached codebase dump and user task, then output a precise, self-contained implementation directive for a junior coding agent. Specify exact file paths, function/class names, exact replacement blocks, and edge cases with no TODOs or ambiguity.\n\nUSER TASK:\n{prompt}",
+    },
+    "paths": {
+        "dump_path": "/home/amaan/opencode-tmp/brain_hands_dump.md",
+        "plan_path": "/home/amaan/opencode-tmp/brain_hands_plan.md",
+    },
+}
+
 COPY_SELECTORS = 'button[aria-label*="Copy" i], button[data-test-id*="copy" i], button[title*="Copy" i]'
-SEND_SELECTORS = 'button[aria-label*="Send" i], button[data-test-id*="send-button" i]'
-
-COLLECT_PROMPT = """DO NOT modify any project files. Select ONLY the core files directly needed for this task (typically 3-8 files): the primary source files, their direct headers/interfaces, immediate callers, and only the essential config/build files required to make the change. Skip large unrelated UI/manifest/resource files (e.g. strings.xml, layouts, generated files, assets, lockfiles) unless the task explicitly asks for them. Keep the total consolidated output under 120 KB; prioritize verbatim contents of the core files over exhaustive coverage.
-
-Write a single consolidated Markdown file to {dump_path} containing: (1) a short file tree of only those core files, and (2) each file's relative path and complete verbatim contents in fenced code blocks.
-
-Task context: {task}
-"""
-
-ARCHITECT_INSTRUCTIONS = """You are the architect for a multi-turn coding session. OpenCode (local 'Hands') has collected the relevant repository context in the attached Markdown dump below. Produce a complete, precise implementation plan as exact mechanical file directives for OpenCode: for each file to create or modify, give its relative path and the complete verbatim final contents in a fenced code block. Do not re-upload or restate the dump in your reply. Follow the user's task below."""
-
-APPLY_PROMPT = """Read {plan_path} and apply every specified file edit verbatim without re-architecting. Do not redesign the approach or make unrequested changes; execute the directives in that file exactly."""
-
 DIRECTIVE_PREFIX = """Output exact mechanical file directives for OpenCode to apply: for each file to create or modify, give its relative path and the complete verbatim final file contents in a fenced code block (or an exact unified diff). Do not re-upload or restate the codebase dump; rely on the conversation history. No prose-only suggestions.
 
 User request: """
@@ -107,6 +116,83 @@ def die(message: str, code: int = 1) -> None:
     print(f"brain-hands: {message}", file=sys.stderr, flush=True)
     raise SystemExit(code)
 
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+
+def load_config() -> dict[str, Any]:
+    cfg: dict[str, Any] = json.loads(json.dumps(DEFAULT_CONFIG))
+
+    path = Path.cwd() / CONFIG_FILENAME
+    if not path.is_file():
+        return cfg
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        die(f"could not read config at {path}: {exc}")
+    if not isinstance(data, dict):
+        die(f"invalid config at {path}")
+    for key, value in data.items():
+        if key in ("hands", "gemini", "paths"):
+            if not isinstance(value, dict):
+                die(f"invalid config section '{key}' in {path}")
+            if key not in cfg or not isinstance(cfg[key], dict):
+                cfg[key] = {}
+            for sub_key, sub_value in value.items():
+                cfg[key][sub_key] = sub_value
+        else:
+            # top-level scalar overrides (e.g. "prompt")
+            cfg[key] = value
+    return cfg
+
+
+def cfg_get(section: str, key: str, default: Any = None) -> Any:
+    try:
+        value = CFG[section][key]
+    except (KeyError, TypeError):
+        value = None
+    if value is None:
+        return default
+    return value
+
+
+def hands_cfg(key: str, default: Any = None) -> Any:
+    return cfg_get("hands", key, default)
+
+
+def gemini_cfg(key: str, default: Any = None) -> Any:
+    return cfg_get("gemini", key, default)
+
+
+def paths_cfg(key: str, default: Any = None) -> Any:
+    return cfg_get("paths", key, default)
+
+
+CFG = load_config()
+
+# Derived defaults from the config.
+PROMPT_BOX_SELECTOR = gemini_cfg("prompt_selector", default="rich-textarea div[contenteditable='true'], div.ql-editor[contenteditable='true'], div[role='textbox'][contenteditable='true']")
+RESPONSE_SELECTOR = gemini_cfg("response_selector", default="model-response, message-content")
+STOP_SELECTORS = gemini_cfg("stop_selector", default="button[aria-label*='Stop' i], button[data-test-id*='stop' i], button[title*='Stop' i]")
+SEND_SELECTORS = gemini_cfg("send_selector", default="button[aria-label*='Send' i], button[data-test-id*='send-button' i]")
+MAX_DUMP_KB = int(hands_cfg("max_dump_kb", default=120) or 120)
+DEFAULT_DUMP_PATH = Path(paths_cfg("dump_path", default=str(DEFAULT_DUMP_PATH)))
+DEFAULT_PLAN_PATH = Path(paths_cfg("plan_path", default=str(DEFAULT_PLAN_PATH)))
+GEMINI_URL = str(gemini_cfg("url", default=GEMINI_URL_DEFAULT))
+
+
+def config_dump_path() -> Path:
+    return Path(paths_cfg("dump_path", default=str(DEFAULT_DUMP_PATH)))
+
+
+def config_plan_path() -> Path:
+    return Path(paths_cfg("plan_path", default=str(DEFAULT_PLAN_PATH)))
+
+
+# ---------------------------------------------------------------------------
+# Session state
+# ---------------------------------------------------------------------------
 
 def session_path() -> Path:
     """State lives in .git/ so it stays per-project and out of git status."""
@@ -151,16 +237,16 @@ def save_session(state: dict[str, Any]) -> Path:
 
 
 def paths_from_state(state: dict[str, Any] | None) -> tuple[Path, Path]:
-    dump = Path(state.get("dump_path") or DEFAULT_DUMP_PATH) if state else DEFAULT_DUMP_PATH
-    plan = Path(state.get("plan_path") or DEFAULT_PLAN_PATH) if state else DEFAULT_PLAN_PATH
+    dump = Path(state.get("dump_path") or config_dump_path()) if state else config_dump_path()
+    plan = Path(state.get("plan_path") or config_plan_path()) if state else config_plan_path()
     return dump.expanduser(), plan.expanduser()
 
 
 def default_state() -> dict[str, Any]:
     return {
         "chat_url": None,
-        "dump_path": str(DEFAULT_DUMP_PATH),
-        "plan_path": str(DEFAULT_PLAN_PATH),
+        "dump_path": str(config_dump_path()),
+        "plan_path": str(config_plan_path()),
         "turn": 0,
     }
 
@@ -175,8 +261,23 @@ def require_session() -> dict[str, Any]:
     return state
 
 
-def run_opencode(args: list[str], description: str) -> None:
-    cmd = ["opencode", "run", "--auto", "--model", DEFAULT_HANDS_MODEL, *args]
+# ---------------------------------------------------------------------------
+# OpenCode (Hands) helpers
+# ---------------------------------------------------------------------------
+
+def default_opencode_model(description: str) -> str:
+    if description == "collecting repository context":
+        return str(hands_cfg("collect_model", default="opencode/hy4-flash-free"))
+    return str(hands_cfg("apply_model", default="opencode/hy4-flash-free"))
+
+
+def run_opencode(args: list[str], description: str, auto: bool | None = None) -> None:
+    if auto is None:
+        auto = bool(hands_cfg("auto", default=True))
+    cmd = ["opencode", "run"]
+    if auto:
+        cmd.append("--auto")
+    cmd += ["--model", default_opencode_model(description), *args]
     print(f"brain-hands: {description} (`{' '.join(cmd)}`)", flush=True)
     try:
         result = subprocess.run(cmd, check=False)
@@ -191,21 +292,31 @@ def dump_size_label(text: str) -> str:
     return f"{total_kb:.1f}" if total_kb < 10 else f"{total_kb:.0f}"
 
 
+def collect_prompt_for(task: str, dump_path: Path) -> str:
+    template = str(hands_cfg("collect_prompt_template", default=""))
+    return template.format(dump_path=dump_path, max_dump_kb=MAX_DUMP_KB, prompt=task)
+
+
+def apply_prompt_for(plan_path: Path) -> str:
+    template = str(hands_cfg("apply_prompt_template", default=""))
+    return template.format(plan_path=plan_path)
+
+
 def collect_context(dump_path: Path, task: str) -> None:
     dump_path.parent.mkdir(parents=True, exist_ok=True)
     if dump_path.exists():
         dump_path.unlink()
     run_opencode(
-        [COLLECT_PROMPT.format(dump_path=dump_path, task=task)],
+        [collect_prompt_for(task, dump_path)],
         "collecting repository context",
     )
     if not dump_path.is_file() or not dump_path.read_text(encoding="utf-8", errors="replace").strip():
         die(f"context dump missing or empty at {dump_path}; aborting before Gemini call")
     size_kb = dump_path.stat().st_size / 1024
     print(f"brain-hands: context dump is {size_kb:.1f} KB ({dump_path})", flush=True)
-    if size_kb > DUMP_TARGET_KB:
+    if size_kb > MAX_DUMP_KB:
         print(
-            f"brain-hands: warning: dump exceeds the {DUMP_TARGET_KB} KB target; "
+            f"brain-hands: warning: dump exceeds the {MAX_DUMP_KB} KB target; "
             "narrow the task scope or ask OpenCode to drop non-core files",
             file=sys.stderr,
             flush=True,
@@ -214,7 +325,7 @@ def collect_context(dump_path: Path, task: str) -> None:
 
 def apply_plan(plan_path: Path) -> None:
     run_opencode(
-        ["--file", str(plan_path), APPLY_PROMPT.format(plan_path=plan_path)],
+        ["--file", str(plan_path), apply_prompt_for(plan_path)],
         "applying Gemini directives",
     )
 
@@ -224,18 +335,20 @@ def write_plan(plan_path: Path, text: str) -> None:
     plan_path.write_text(text, encoding="utf-8")
 
 
-def login_help() -> str:
-    return (
-        "No logged-in Gemini browser profile found. Run `brain-hands login` once to sign into "
-        "https://gemini.google.com in the persistent browser profile, then retry."
-    )
+# ---------------------------------------------------------------------------
+# Browser helpers
+# ---------------------------------------------------------------------------
+
+def profile_dir_path() -> Path:
+    raw = str(gemini_cfg("profile_dir", default=str(Path.home() / ".local/share/brain-hands/browser_profile")))
+    return Path(raw).expanduser()
 
 
 def launch_context(pw, headed: bool):
-    BROWSER_PROFILE.parent.mkdir(parents=True, exist_ok=True)
-    print(f"brain-hands: opening persistent browser profile at {BROWSER_PROFILE}", flush=True)
+    profile_dir_path().parent.mkdir(parents=True, exist_ok=True)
+    print(f"brain-hands: opening persistent browser profile at {profile_dir_path()}", flush=True)
     context = pw.chromium.launch_persistent_context(
-        user_data_dir=str(BROWSER_PROFILE),
+        user_data_dir=str(profile_dir_path()),
         headless=not headed,
         args=["--disable-blink-features=AutomationControlled"],
         viewport={"width": 1440, "height": 900},
@@ -276,9 +389,9 @@ def any_visible(locator: Locator) -> bool:
 
 def wait_prompt_box(page: Page) -> Locator:
     check_login_redirect(page)
-    prompt_box = page.locator(PROMPT_SELECTOR).first
+    prompt_box = page.locator(PROMPT_BOX_SELECTOR).first
     try:
-        prompt_box.wait_for(state="visible", timeout=20000)
+        prompt_box.wait_for(state="visible", timeout=int(PROMPT_BOX_WAIT_SEC * 1000))
     except PlaywrightTimeoutError:
         save_debug(page)
         die(
@@ -409,7 +522,8 @@ def extract_latest_response(page: Page) -> str:
 
 def wait_for_response(page: Page) -> str:
     print("brain-hands: waiting for Web Gemini response...", flush=True)
-    deadline = time.monotonic() + SEND_TIMEOUT
+    send_timeout = float(gemini_cfg("timeout_sec", default=90) or 90)
+    deadline = time.monotonic() + send_timeout
     stop_loc = page.locator(STOP_SELECTORS)
     last_text = ""
     last_change = time.monotonic()
@@ -435,7 +549,7 @@ def wait_for_response(page: Page) -> str:
 
     save_debug(page)
     die(
-        f"timed out after {SEND_TIMEOUT:g}s waiting for Web Gemini to finish streaming; "
+        f"timed out after {send_timeout:g}s waiting for Web Gemini to finish streaming; "
         "check the debug screenshot, or `brain-hands reset` to start a new chat"
     )
 
@@ -479,6 +593,10 @@ def ask_gemini_browser(
             context.close()
 
 
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+
 def cmd_login(_args: argparse.Namespace) -> None:
     with sync_playwright() as pw:
         context = launch_context(pw, headed=True)
@@ -496,9 +614,14 @@ def cmd_login(_args: argparse.Namespace) -> None:
                 print("\nbrain-hands: login interrupted; session may be incomplete", file=sys.stderr, flush=True)
                 return
             context.close()
-            print(f"brain-hands: browser session saved to {BROWSER_PROFILE}", flush=True)
+            print(f"brain-hands: browser session saved to {profile_dir_path()}", flush=True)
         except Exception as exc:
             die(f"browser login failed: {type(exc).__name__}: {exc}")
+
+
+def architect_instructions_for(task: str) -> str:
+    template = str(gemini_cfg("architect_prompt_template", default=""))
+    return template.format(prompt=task)
 
 
 def cmd_start(args: argparse.Namespace) -> None:
@@ -520,7 +643,7 @@ def cmd_start(args: argparse.Namespace) -> None:
         headed=args.headed,
         dump_path=dump,
         attach_dump=args.file,
-        prefix=ARCHITECT_INSTRUCTIONS if dump else None,
+        prefix=architect_instructions_for(args.prompt) if dump else None,
     )
     state["chat_url"] = chat_url
     state["turn"] = 1
@@ -611,6 +734,18 @@ def cmd_reset(_args: argparse.Namespace) -> None:
         print("brain-hands: no session files to remove", flush=True)
 
 
+def cmd_init(args: argparse.Namespace) -> None:
+    path = Path.cwd() / CONFIG_FILENAME
+    if path.exists() and not args.force:
+        die(f"{path} already exists; use --force to overwrite")
+    path.write_text(json.dumps(DEFAULT_CONFIG, indent=2) + "\n", encoding="utf-8")
+    print(f"brain-hands: config written to {path}")
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="brain-hands",
@@ -618,15 +753,19 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=EPILOG,
     )
-    parser.add_argument("--headless", dest="global_headless", action="store_true", help="Hide the browser window (headed by default)")
-    parser.add_argument("--headed", dest="global_headless", action="store_false", help="Show the browser window (default)")
+    parser.add_argument("--headless", dest="global_headless", action="store_true", help="Hide the browser window")
+    parser.add_argument("--headed", dest="global_headed", action="store_false", help="Show the browser window (default)")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_login = sub.add_parser("login", help="Sign into Gemini once in a persistent browser profile")
     p_login.set_defaults(func=cmd_login)
 
+    p_init = sub.add_parser("init", help="Write ./brain-hands.orch.json with default configuration")
+    p_init.add_argument("--force", action="store_true", help="Overwrite the config file if it exists")
+    p_init.set_defaults(func=cmd_init)
+
     def add_heading_flags(subparser: argparse.ArgumentParser) -> None:
-        subparser.add_argument("--headless", dest="headless", action="store_true", default=False, help="Hide the browser window (headed by default)")
+        subparser.add_argument("--headless", dest="headless", action="store_true", default=None, help="Hide the browser window")
         subparser.add_argument("--headed", dest="headless", action="store_false", help="Show the browser window (default)")
 
     def add_file_flag(subparser: argparse.ArgumentParser, help_text: str) -> None:
@@ -637,7 +776,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Collect core repo files and send the plan; dump is pasted into the input box (or attached as a file with --file)",
     )
     p_start.add_argument("prompt", help="Task description for Gemini")
-    p_start.add_argument("--model", default=DEFAULT_HANDS_MODEL, help="OpenCode model ID (default: %(default)s)")
+    p_start.add_argument("--model", default=None, help="OpenCode model ID (overrides config)")
     add_file_flag(p_start, "Attach the collected dump as a file via Gemini's file upload (default: paste it as text)")
     p_start.add_argument("--no-dump", action="store_true", help="Skip context collection and dump injection (text prompt only)")
     add_heading_flags(p_start)
@@ -647,7 +786,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_next.add_argument("follow_up_prompt", help="Follow-up instruction")
     add_file_flag(p_next, "Regenerate core repo files and attach the dump as a file via Gemini's file upload")
     p_next.add_argument("--refresh-dump", action="store_true", help="Regenerate core repo files and paste the dump into the input box as text")
-    p_next.add_argument("--model", default=DEFAULT_HANDS_MODEL, help="OpenCode model ID (default: %(default)s)")
+    p_next.add_argument("--model", default=None, help="OpenCode model ID (overrides config)")
     add_heading_flags(p_next)
     p_next.set_defaults(func=cmd_next)
 
@@ -655,7 +794,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_fix.add_argument("error_or_build_cmd", help="Literal error text, or a shell command with --run")
     p_fix.add_argument("--run", action="store_true", help="Execute the argument as a shell command and use its output")
     add_file_flag(p_fix, "Regenerate core repo files and attach the dump as a file via Gemini's file upload")
-    p_fix.add_argument("--model", default=DEFAULT_HANDS_MODEL, help="OpenCode model ID (default: %(default)s)")
+    p_fix.add_argument("--model", default=None, help="OpenCode model ID (overrides config)")
     add_heading_flags(p_fix)
     p_fix.set_defaults(func=cmd_fix)
 
@@ -665,11 +804,23 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
+    global CFG
     parser = build_parser()
     args = parser.parse_args()
-    global DEFAULT_HANDS_MODEL
-    DEFAULT_HANDS_MODEL = getattr(args, "model", None) or DEFAULT_HANDS_MODEL
-    args.headed = not (args.global_headless or getattr(args, "headless", False))
+
+    # CLI --model overrides the JSON config values.
+    if getattr(args, "model", None):
+        CFG["hands"]["collect_model"] = args.model
+        CFG["hands"]["apply_model"] = args.model
+
+    # Resolve headed (default comes from config `gemini.headless`).
+    cli_headed = getattr(args, "headless", None)
+    if cli_headed is None:
+        if getattr(args, "global_headed", False):
+            cli_headed = True
+        else:
+            cli_headed = not bool(gemini_cfg("headless", default=True))
+    args.headed = cli_headed
     args.func(args)
 
 
